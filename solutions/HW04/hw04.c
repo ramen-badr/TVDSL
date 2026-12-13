@@ -28,8 +28,9 @@ static Ins ins[1 << 16];
 static int nins, opspool[1 << 16], nopool; /* инструкции и пул их списков */
 
 /* Функция в IR: объявление в AST, число параметров и возвратов, диапазон инструкций, переменные
-   (имена по номерам); nv0, nc0 — число вершин графа конфликтов и цветов до оптимизаций. */
-typedef struct { Node *decl; int npar, nret, ib, ie, nv, nv0, nc0; const char *vn[MAXV]; } IFn;
+   (имена по номерам); va[v] — переменная v имеет тип int[]; nv0, nc0 — число вершин графа
+   конфликтов и цветов до оптимизаций. */
+typedef struct { Node *decl; int npar, nret, ib, ie, nv, nv0, nc0; bool va[MAXV]; const char *vn[MAXV]; } IFn;
 static IFn fns[64];
 static char vpool[1 << 16];    /* пул имен переменных IR */
 static size_t vsp;
@@ -46,8 +47,8 @@ static void fail(const char *msg) { strcpy(runmsg, msg); longjmp(runerr, 1); }
 /* Выход при превышении лимитов представления (как в базе HW3). */
 static void bail(void) { fprintf(out, "программа слишком велика\n"); exit(1); }
 
-/* Бинарная операция над int: переполнение — по модулю 2^32 (не ошибка);
-   деление на 0 и INT_MIN / -1 — ошибка выполнения. */
+/* Бинарная операция над int: переполнение — по модулю 2^32 (не ошибка, в том числе INT_MIN / -1);
+   деление на 0 — ошибка выполнения. */
 static int32_t calc(const char *op, int32_t a, int32_t b) {
     uint32_t x = a, y = b;
     switch (op[0]) {
@@ -55,8 +56,8 @@ static int32_t calc(const char *op, int32_t a, int32_t b) {
     case '-': return x - y;
     case '*': return x * y;
     case '/':
-        if (!b || (a == INT32_MIN && b == -1)) fail(b ? "деление INT_MIN / -1" : "деление на ноль");
-        return a / b;
+        if (!b) fail("деление на ноль");
+        return a == INT32_MIN && b == -1 ? a : a / b;
     case '<': return op[1] ? a <= b : a < b;
     case '>': return op[1] ? a >= b : a > b;
     case '=': return a == b;
@@ -177,6 +178,7 @@ static int gen_expr(Node *e, int dst) {
         }
         Ins *p = &ins[nins++];
         *p = (Ins){.kind = I_CALL, .fn = e->str, .n = 1, .b = n, .list = opspool + nopool};
+        fns[cf].va[dst] = func_find(e->str)->rt[0] == TY_ARR; /* временная может хранить массив — результат вызова */
         opspool[nopool++] = dst;
         for (int k = 0; k < n; k++) opspool[nopool++] = args[k];
         return dst;
@@ -210,6 +212,7 @@ static void gen_stmt(Node *s) {
     case N_ASSIGN: {
         int x = var(s->kid->str);
         int v = gen_expr(s->kid->next, x);
+        if (v >= 0 && v != x) fns[cf].va[x] = fns[cf].va[v]; /* x := y: массив-источник задает тип x */
         if (v != x) ins[nins++] = (Ins){.kind = I_COPY, .dst = x, .a = v}; /* литерал или переменная */
         break;
     }
@@ -217,14 +220,19 @@ static void gen_stmt(Node *s) {
         int i = gen_expr(s->kid->next, -1);
         int v = gen_expr(s->kid->next->next, -1);
         int a = var(s->kid->str);
+        fns[cf].va[a] = true;
         ins[nins++] = (Ins){.kind = I_UPD, .dst = a, .a = a, .b = i, .c = v};
         break;
     }
     case N_MASSIGN: {
         Node *call = s->kid->next;
+        Func *fn = func_find(call->str);
         int args[16], res[16], n = 0, m = 0;
         for (Node *x = call->kid; x; x = x->next) args[n++] = gen_expr(x, -1);
-        for (Node *x = s->kid->kid; x; x = x->next) res[m++] = var(x->str);
+        for (Node *x = s->kid->kid; x; x = x->next, m++) {
+            res[m] = var(x->str);
+            fns[cf].va[res[m]] = fn->rt[m] == TY_ARR; /* тип результата — из сигнатуры */
+        }
         Ins *p = &ins[nins++];
         *p = (Ins){.kind = I_CALL, .fn = call->str, .n = m, .b = n, .list = opspool + nopool};
         for (int k = 0; k < m; k++) opspool[nopool++] = res[k];
@@ -264,16 +272,20 @@ static void gen_stmt(Node *s) {
     }
 }
 
-/* Функция: параметры и возвраты получают номера 0..npar+nret-1, затем тело и «return возвратов». */
+/* Функция: параметры, возвраты и uses-локальные получают номера первыми, затем тело и «return возвратов».
+   Тип int[] берется из объявления; тип локальной без аннотации выводится при генерации тела
+   (копия массива, результат вызова, индексированная запись). */
 static void gen_func(Node *d) {
     IFn *f = &fns[cf = nfn++];
     Node *body = d->kid;
     *f = (IFn){.decl = d, .ib = nins};
     nlab = ntmp = 0;
     for (Node *c = d->kid; c; c = c->next) {
-        if (c->kind == N_PARAM) { var(c->str); f->npar++; }
+        if (c->kind == N_PARAM) { f->va[var(c->str)] = c->num != 0; f->npar++; }
         if (c->kind == N_RETURNS)
-            for (Node *r = c->kid; r; r = r->next) { var(r->str); f->nret++; }
+            for (Node *r = c->kid; r; r = r->next) { f->va[var(r->str)] = r->num != 0; f->nret++; }
+        if (c->kind == N_USES)
+            for (Node *u = c->kid; u; u = u->next) f->va[var(u->str)] = u->num == 2;
         body = c;
     }
     gen_stmt(body);
@@ -438,7 +450,7 @@ static bool simplify(Ins *p) {
     if (p->kind != I_BIN) return false;
     if (a < 0 && b < 0) {
         int32_t x = kons[-1 - a], y = kons[-1 - b];
-        if (strcmp(op, "/") || (y && !(x == INT32_MIN && y == -1))) TOCOPY(konst(calc(op, x, y)));
+        if (strcmp(op, "/") || y) TOCOPY(konst(calc(op, x, y)));
         return false;
     }
     if (!strcmp(op, "+") && ISK(a, 0)) TOCOPY(b);
@@ -741,6 +753,15 @@ static int ir_find(const char *name) {
     return -1;
 }
 
+/* Новый массив из нулей длины len в пуле; возвращает его индекс. */
+static int newarr(long len) {
+    if (narr == (int)(sizeof arrs / sizeof *arrs) || nada + len > (long)(sizeof adata / sizeof *adata)) fail("нехватка памяти");
+    arrs[narr] = (Arr){nada, (int)len};
+    memset(adata + nada, 0, len * sizeof *adata);
+    nada += (int)len;
+    return narr++;
+}
+
 /* Исполняет функцию fi с аргументами args, результаты — в res (кадр r — значения ее переменных). */
 static void exec(int fi, Val *args, Val *res) {
     IFn *f = &fns[fi];
@@ -749,6 +770,8 @@ static void exec(int fi, Val *args, Val *res) {
     Arr *s;
     if (++depth > 4096) fail("слишком глубокая рекурсия");
     for (int k = 0; k < f->npar; k++) r[k] = args[k];
+    for (int k = f->npar; k < f->nv; k++) /* локальные и возвращаемые int[] содержат пустой массив */
+        if (f->va[k]) r[k] = (Val){0, newarr(0)};
     for (;;) {
         Ins *p = &ins[pc++];
         switch (p->kind) {
@@ -761,15 +784,18 @@ static void exec(int fi, Val *args, Val *res) {
             break;
         case I_LOAD: case I_UPD: {
             int32_t i = value(r, p->b).k;
+            int n;
             s = &arrs[r[p->a].arr];
-            if (i < 0 || i >= s->len) fail("выход за границы массива");
-            if (p->kind == I_LOAD) { r[p->dst] = (Val){adata[s->off + i], -1}; break; }
-            if (narr == (int)(sizeof arrs / sizeof *arrs) || nada + s->len > (int)(sizeof adata / sizeof *adata)) fail("нехватка памяти");
-            arrs[narr] = (Arr){nada, s->len}; /* новый массив — копия с замененным элементом */
-            memcpy(adata + nada, adata + s->off, s->len * sizeof *adata);
-            adata[nada + i] = value(r, p->c).k;
-            nada += s->len;
-            r[p->dst] = (Val){0, narr++};
+            if (i < 0) fail("выход за границы массива"); /* запись по отрицательному индексу */
+            if (p->kind == I_LOAD) { /* чтение допустимо при 0 <= i < length */
+                if (i >= s->len) fail("выход за границы массива");
+                r[p->dst] = (Val){adata[s->off + i], -1};
+                break;
+            }
+            n = newarr(i < s->len ? s->len : (long)i + 1); /* запись за конец растягивает массив нулями */
+            memcpy(adata + arrs[n].off, adata + s->off, s->len * sizeof *adata);
+            adata[arrs[n].off + i] = value(r, p->c).k;
+            r[p->dst] = (Val){0, n};
             break;
         }
         case I_IF: if (value(r, p->a).k) pc = labpos[fi][p->lab]; break;
@@ -1264,16 +1290,77 @@ static const struct { const char *name, *src, *run, *off, *want; } IRT[] = {
      "Метрики: инструкций 2 → 2, переменных 2 → 2, цветов 1 → 1\n"
      "Вклад оптимизаций (инструкций): константы, копии и упрощения — переписано 0; CSE — заменено 0; DCE — удалено 0; недостижимые блоки и переходы — удалено 0\n"
      "  после: f([1,2]) → исключение: выход за границы массива\n"},
-    {"массивы: выход за границы в update", "g(a:int[]) returns b:int[] { b = a; b[7] = 1; }", "g [1,2]", "",
-     "function g(a:int[]) returns (b:int[])\n"
-     "  b := update(a, 7, 1)\n"
-     "  return b\n"
-     "=== CFG ===\n"
-     "CFG g: 1 блоков\n"
-     "  B0 -> выход\n"
-     "Метрики: инструкций 3 → 2, переменных 2 → 2, цветов 1 → 1\n"
-     "Вклад оптимизаций (инструкций): константы, копии и упрощения — переписано 1; CSE — заменено 0; DCE — удалено 1; недостижимые блоки и переходы — удалено 0\n"
-     "  после: g([1,2]) → исключение: выход за границы массива\n"},
+    {"массивы: запись за конец растягивает массив нулями",
+     "g(a:int[], i:int) returns b:int[] { b = a; b[i] = 1; }", "g [1,2] 4", "", 
+          "function g(a:int[], i:int) returns (b:int[])\n"
+          "  b := update(a, i, 1)\n"
+          "  return b\n"
+          "=== CFG ===\n"
+          "CFG g: 1 блоков\n"
+          "  B0 -> выход\n"
+          "Метрики: инструкций 3 → 2, переменных 3 → 3, цветов 2 → 2\n"
+          "Вклад оптимизаций (инструкций): константы, копии и упрощения — переписано 1; CSE — заменено 0; DCE — удалено 1; недостижимые блоки и переходы — удалено 0\n"
+          "  после: g([1,2], 4) = [1, 2, 0, 0, 1]\n"},
+    {"массивы: запись по отрицательному индексу — исключение",
+     "g(a:int[], i:int) returns b:int[] { b = a; b[i] = 1; }", "g [1,2] -1", "", 
+          "function g(a:int[], i:int) returns (b:int[])\n"
+          "  b := update(a, i, 1)\n"
+          "  return b\n"
+          "=== CFG ===\n"
+          "CFG g: 1 блоков\n"
+          "  B0 -> выход\n"
+          "Метрики: инструкций 3 → 2, переменных 3 → 3, цветов 2 → 2\n"
+          "Вклад оптимизаций (инструкций): константы, копии и упрощения — переписано 1; CSE — заменено 0; DCE — удалено 1; недостижимые блоки и переходы — удалено 0\n"
+          "  после: g([1,2], -1) → исключение: выход за границы массива\n"},
+    {"массивы: пустой массив при входе и расширение записью",
+     "growarray() returns a:int[] { a[0] = 42; a[3] = 17; }", "growarray", "", 
+          "function growarray() returns (a:int[])\n"
+          "  a := update(a, 0, 42)\n"
+          "  a := update(a, 3, 17)\n"
+          "  return a\n"
+          "=== CFG ===\n"
+          "CFG growarray: 1 блоков\n"
+          "  B0 -> выход\n"
+          "Метрики: инструкций 3 → 3, переменных 1 → 1, цветов 1 → 1\n"
+          "Вклад оптимизаций (инструкций): константы, копии и упрощения — переписано 0; CSE — заменено 0; DCE — удалено 0; недостижимые блоки и переходы — удалено 0\n"
+          "  после: growarray() = [42, 0, 0, 17]\n"},
+    {"массивы: неинициализированная int[]-локальная пуста",
+     "f() returns r:int uses t:int[] { r = length(t); }", "f", "", 
+          "function f() returns (r:int)\n"
+          "  r := length t\n"
+          "  return r\n"
+          "=== CFG ===\n"
+          "CFG f: 1 блоков\n"
+          "  B0 -> выход\n"
+          "Метрики: инструкций 2 → 2, переменных 2 → 2, цветов 1 → 1\n"
+          "Вклад оптимизаций (инструкций): константы, копии и упрощения — переписано 0; CSE — заменено 0; DCE — удалено 0; недостижимые блоки и переходы — удалено 0\n"
+          "  после: f() = 0\n"},
+    {"INT_MIN / -1 — переполнение по модулю, а не ошибка",
+     "f(x:int) returns r:int { r = x / -1; }", "f -2147483648", "", 
+          "function f(x:int) returns (r:int)\n"
+          "  r := x / -1\n"
+          "  return r\n"
+          "=== CFG ===\n"
+          "CFG f: 1 блоков\n"
+          "  B0 -> выход\n"
+          "Метрики: инструкций 3 → 2, переменных 3 → 2, цветов 2 → 1\n"
+          "Вклад оптимизаций (инструкций): константы, копии и упрощения — переписано 2; CSE — заменено 0; DCE — удалено 1; недостижимые блоки и переходы — удалено 0\n"
+          "  после: f(-2147483648) = -2147483648\n"},
+    {"вывод int[] по индексированной записи",
+     "f() returns r:int { a[0] = 1; a[1] = a[0] + 1; r = length(a); }", "f", "", 
+          "function f() returns (r:int)\n"
+          "  a := update(a, 0, 1)\n"
+          "  t1 := load a[0]\n"
+          "  t2 := t1 + 1\n"
+          "  a := update(a, 1, t2)\n"
+          "  r := length a\n"
+          "  return r\n"
+          "=== CFG ===\n"
+          "CFG f: 1 блоков\n"
+          "  B0 -> выход\n"
+          "Метрики: инструкций 6 → 6, переменных 4 → 4, цветов 2 → 2\n"
+          "Вклад оптимизаций (инструкций): константы, копии и упрощения — переписано 0; CSE — заменено 0; DCE — удалено 0; недостижимые блоки и переходы — удалено 0\n"
+          "  после: f() = 2\n"},
     {"assert/assume — аннотации, кода не дают",
      "safe_div(x:int, y:int) returns r:int { assume y != 0; r = x / y; assert r * y == x; }", "safe_div 7 2", "",
      "function safe_div(x:int, y:int) returns (r:int)\n"
@@ -1447,6 +1534,8 @@ static int test_examples(int n, char **paths) {
     return failed;
 }
 
+#ifndef FUNNY_LIB /* при сборке как библиотеки (проект: Go + cgo) main не нужен — доступ через API проекта */
+
 /* Прогон: тесты HW2 и HW3 (база), тесты IR, затем файлы. Опции:
    -O0/-O1 — все оптимизации выключены/включены (по умолчанию включены); -fconst, -fcse, -fdce, -funreach
    и -fno-… — по одной; -r K — лимит регистров (раскраска свыше K — spill); --dot — CFG и граф конфликтов
@@ -1484,3 +1573,4 @@ int main(int argc, char **argv) {
     failed += test_examples(nfiles, files);
     return failed ? 1 : 0;
 }
+#endif

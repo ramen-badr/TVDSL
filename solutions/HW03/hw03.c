@@ -200,7 +200,8 @@ static Node *parse_decl(void) {
     expect(T_RPAREN);
     if (eat(T_FARROW)) {
         add(d, parse_expr());
-        expect(T_SEMI);
+        /* ';' после формулы можно опустить, если далее сразу объявление или конец файла (пример step14/sqrt.funny) */
+        if (!eat(T_SEMI) && !check(T_IDENT) && !check(T_EOF)) expect(T_SEMI);
         return d;
     }
     d->kind = N_FUNC;
@@ -597,12 +598,14 @@ static Sym *sym_find(const char *name) {
     return NULL;
 }
 
-/* Добавляет имя в текущую область; повторное объявление — ошибка. */
+/* Добавляет имя в текущую область; повторное объявление в той же области — ошибка
+   (во вложенной области имя может затенять внешнее — как переменная вложенного квантора). */
 static void sym_add(const Node *at, const char *name, int ty, bool ro) {
-    if (sym_find(name)) {
-        semerr(at, "повторное объявление '%s'", name);
-        return;
-    }
+    for (int i = nsym - 1; i >= scopes[nscope - 1]; i--)
+        if (!strcmp(syms[i].name, name)) {
+            semerr(at, "повторное объявление '%s'", name);
+            return;
+        }
     syms[nsym++] = (Sym){name, ty, ro};
 }
 
@@ -685,9 +688,9 @@ static void check_stmt(Node *s) {
     case N_UPDATE: {
         Node *var = s->kid;
         Sym *v = sym_find(var->str);
-        if (!v) semerr(var, "неизвестное имя '%s'", var->str);
+        if (!v) sym_add(var, var->str, TY_ARR, false); /* индексированная запись объявляет локальную int[] */
         else if (v->ro) semerr(var, "запись в параметр '%s'", var->str);
-        else if (v->ty == TY_NONE) semerr(var, "тип '%s' не выведен к моменту обновления", var->str);
+        else if (v->ty == TY_NONE) v->ty = TY_ARR; /* тип локальной без аннотации выводится из a[i] = v */
         else if (v->ty != TY_ARR)
             semerr(var, "обновление элемента: '%s' должен быть int[], получен %s", var->str, TYNM[v->ty]);
         int i = type_expr(s->kid->next);
@@ -1036,6 +1039,15 @@ static const struct { const char *name, *src, *want; } TESTS[] = {
      "1:1: ожидалось имя, получено 'int'"},
     {"число с ведущим нулем", "main() returns r:int { r = 01; }",
      "1:28: лексическая ошибка: число с ведущим нулем"},
+    {"формула без ';' перед следующим объявлением", "pos(x:int) => x > 0\nmain() returns r:int { r = 1; }",
+     "(formula pos (param x int)\n"
+     "  (> (var x) (int 0)))\n"
+     "(function main\n"
+     "  (returns (param r int))\n"
+     "  (block\n"
+     "    (assign (var r) (int 1))))\n"},
+    {"после формулы — не объявление", "f() => true 1;",
+     "1:13: ожидалось ';', получено число '1'"},
 };
 
 /* Прогон синтаксического теста: без ошибок печатается дамп AST. */
@@ -1182,6 +1194,43 @@ static const struct { const char *name, *src, *want; } SEMT[] = {
      "1:28: семантическая ошибка: неизвестная функция 'foo'\n"},
     {"формула в арифметике", "t() => true; main() returns r:int { r = t() + 1; }",
      "1:45: семантическая ошибка: оператор '+': ожидался int и int, получены bool и int\n"},
+    {"переменная вложенного квантора затеняет внешнюю",
+     "f(n:int) returns r:int { assert forall (i:int | 0 <= i and i < n -> exists (i:int | i == n)); r = 1; }",
+     "(function f (param n int)\n"
+     "  (returns (param r int))\n"
+     "  (block\n"
+     "    (assert\n"
+     "      (forall :bool (param i int)\n"
+     "        (-> :bool\n"
+     "          (and :bool\n"
+     "            (<= :bool (int 0 :int) (var i :int))\n"
+     "            (< :bool (var i :int) (var n :int)))\n"
+     "          (exists :bool (param i int)\n"
+     "            (== :bool (var i :int) (var n :int))))))\n"
+     "    (assign (var r) (int 1 :int))))\n"},
+    {"вывод int[] по индексированной записи",
+     "f() returns r:int { a[0] = 1; a[1] = a[0] + 1; r = length(a); }",
+     "(function f\n"
+     "  (returns (param r int))\n"
+     "  (block\n"
+     "    (update (var a) (int 0 :int) (int 1 :int))\n"
+     "    (update (var a) (int 1 :int)\n"
+     "      (+ :int\n"
+     "        (index :int (var a :int[]) (int 0 :int)) (int 1 :int)))\n"
+     "    (assign (var r)\n"
+     "      (call length :int (var a :int[])))))\n"},
+    {"uses-локальная без типа: int[] по индексированной записи",
+     "g() returns r:int uses b { b[0] = 5; r = b[0]; }",
+     "(function g\n"
+     "  (returns (param r int))\n"
+     "  (uses (local b))\n"
+     "  (block\n"
+     "    (update (var b) (int 0 :int) (int 5 :int))\n"
+     "    (assign (var r)\n"
+     "      (index :int (var b :int[]) (int 0 :int)))))\n"},
+    {"конфликт: int и индексированная запись",
+     "f() returns r:int { a = 1; a[0] = 2; r = 0; }",
+     "1:28: семантическая ошибка: обновление элемента: 'a' должен быть int[], получен int\n"},
 };
 
 /* Прогон семантического теста через полный анализ. */

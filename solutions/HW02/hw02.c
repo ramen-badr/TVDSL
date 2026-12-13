@@ -192,7 +192,8 @@ static Node *parse_decl(void) {
     expect(T_RPAREN);
     if (eat(T_FARROW)) {
         add(d, parse_expr());
-        expect(T_SEMI);
+        /* ';' после формулы можно опустить, если далее сразу объявление или конец файла (пример step14/sqrt.funny) */
+        if (!eat(T_SEMI) && !check(T_IDENT) && !check(T_EOF)) expect(T_SEMI);
         return d;
     }
     d->kind = N_FUNC;
@@ -720,6 +721,15 @@ static const struct { const char *name, *src, *want; } TESTS[] = {
      "1:1: ожидалось имя, получено 'int'"},
     {"число с ведущим нулем", "main() returns r:int { r = 01; }",
      "1:28: лексическая ошибка: число с ведущим нулем"},
+    {"формула без ';' перед следующим объявлением", "pos(x:int) => x > 0\nmain() returns r:int { r = 1; }",
+     "(formula pos (param x int)\n"
+     "  (> (var x) (int 0)))\n"
+     "(function main\n"
+     "  (returns (param r int))\n"
+     "  (block\n"
+     "    (assign (var r) (int 1))))\n"},
+    {"после формулы — не объявление", "f() => true 1;",
+     "1:13: ожидалось ';', получено число '1'"},
 };
 
 /* Прогон одного теста. */
