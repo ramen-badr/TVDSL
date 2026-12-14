@@ -62,10 +62,13 @@ cp spin ~/bin/spin            # или в любой каталог из PATH
 
 ```sh
 cd solutions/HW05
-make verify     # прогнать все 5 свойств по обеим моделям (нужен spin в PATH)
+make verify     # прогнать все 5 свойств по обеим моделям (Spin по умолчанию из ~/bin/spin)
 make trace_mutex  # контрпример к взаимному исключению (ошибочная модель)
 make clean
 ```
+
+Spin берётся из `~/bin/spin` (см. «Установка Spin»); если бинарник в другом месте —
+`make SPIN=/путь/к/spin verify`.
 
 Порядок проверки одного свойства вручную: `spin -a peterson.pml` → `cc -o pan pan.c` →
 `./pan -a -N <свойство>`. Живость проверяется со слабой справедливостью `./pan -a -f -N no_starve*`

@@ -1,4 +1,4 @@
-SPIN ?= spin
+SPIN ?= $(HOME)/bin/spin
 CC   ?= cc
 
 MODELS = peterson.pml peterson_bug.pml
