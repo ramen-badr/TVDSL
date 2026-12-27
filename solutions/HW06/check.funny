@@ -1,0 +1,85 @@
+// Автоматическая проверка примеров HW6 (бонус +1 балл).
+// Каждая процедура из README вызывается на нескольких входах; выбор аргументов
+// гарантирует предусловие P, а assert проверяет постусловие Q на результате.
+// Запуск: make test — check.sh компилирует файл компилятором funnyc
+// из solutions/Project с флагом --runtime-asserts.
+
+// Задача 1: модуль числа (ветвление). P = true, Q связывает y с x в обеих ветках.
+absVal(x: int) returns y: int
+  ensures y >= 0 and (x >= 0 -> y == x) and (x < 0 -> y == -x)
+{
+    if (x >= 0) { y = x; } else { y = -x; }
+}
+
+// Задача 2: сумма 1 + 2 + ... + n (цикл с накоплением).
+// Инвариант: после i итераций s == i*(i+1)/2 и границы i не нарушены.
+sumTo(n: int) requires n >= 0 returns s: int
+  ensures s == n * (n + 1) / 2
+  uses i: int {
+    i = 0;
+    s = 0;
+    while (i < n)
+        invariant 0 <= i and i <= n and s == i * (i + 1) / 2
+    {
+        s = s + i + 1;
+        i = i + 1;
+    }
+}
+
+// Задача 3: деление с остатком вычитаниями (цикл + многозначный возврат).
+// Постусловие говорит о каждом компоненте кортежа (q, r) отдельно.
+divmod(a: int, b: int) requires a >= 0 and b > 0
+  returns q: int, r: int
+  ensures a == q * b + r and 0 <= r and r < b {
+    q = 0;
+    r = a;
+    while (r >= b)
+        invariant a == q * b + r and r >= 0
+    {
+        r = r - b;
+        q = q + 1;
+    }
+}
+
+// Задача 4: целочисленный квадратный корень (наибольшее x с x*x <= n).
+// Инвариант слабее постусловия: верхнюю границу даёт отрицание сторожа.
+isqrt(n: int) requires n >= 0 returns x: int
+  ensures x * x <= n and (x + 1) * (x + 1) > n {
+    x = 0;
+    while ((x + 1) * (x + 1) <= n)
+        invariant 0 <= x and x * x <= n
+    {
+        x = x + 1;
+    }
+}
+
+// Точка входа: без --run funnyc исполняет main без параметров автоматически.
+// 12 вызовов покрывают края: нули, границы переходов ветвления, точные квадраты.
+main() returns res: int
+  uses y: int, s: int, q: int, r: int, x: int {
+    y = absVal(-5);
+    assert y == 5 and y >= 0;
+    y = absVal(0);
+    assert y == 0;
+    y = absVal(7);
+    assert y == 7;
+    s = sumTo(0);
+    assert s == 0;
+    s = sumTo(1);
+    assert s == 1;
+    s = sumTo(10);
+    assert s == 55;
+    q, r = divmod(17, 5);
+    assert q == 3 and r == 2;
+    q, r = divmod(0, 3);
+    assert q == 0 and r == 0;
+    x = isqrt(0);
+    assert x == 0;
+    x = isqrt(15);
+    assert x == 3;
+    x = isqrt(16);
+    assert x == 4;
+    x = isqrt(17);
+    assert x == 4;
+    res = 1;
+}
