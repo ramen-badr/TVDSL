@@ -1,8 +1,8 @@
-funnyc: ../HW01/dfa.h
-	go build -o funnyc .
+funnyc: funnyc.c ../HW01/dfa.h
+	cc -std=gnu99 -O2 -Wall -Wextra -DFUNNY_LIB -I../HW01 -o funnyc funnyc.c
 
 test: funnyc
-	go test ./...
+	./funnyc test
 
 ../HW01/dfa.h: ../HW01/hw01
 	cd ../HW01 && ./hw01 > /dev/null
