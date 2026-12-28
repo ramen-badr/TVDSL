@@ -142,6 +142,7 @@ static char *itxt(int i, char *buf) {
 /* ===================== Пункт 1. Генерация IR из аннотированного AST ===================== */
 
 static void gen_cond(Node *e, int lt, int lf), gen_stmt(Node *s);
+static void (*gen_check)(Node *stmt); /* проект: порождение кода проверок assert/assume во время выполнения (0 — выключено) */
 
 /* Инструкция-метка «L:»; запоминает позицию для переходов. */
 static void gen_lab(int l) { labpos[cf][l] = nins; ins[nins++] = (Ins){.kind = I_LAB, .lab = l}; }
@@ -269,6 +270,9 @@ static void gen_stmt(Node *s) {
         gen_lab(lend);
         break;
     }
+    case N_ASSERT: case N_ASSUME:
+        if (gen_check) gen_check(s); /* код проверок — только когда его порождает проект (бонус) */
+        break;
     }
 }
 
