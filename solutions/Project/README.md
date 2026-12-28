@@ -393,8 +393,6 @@ $ ./funnyc -o . reverse.txt --run main '[7]' 1
 main([7], 1) = [7]
 $ ./funnyc -o . sqrt.txt --run main 16   # целочисленная арифметика и цикл
 main(16) = 4                                        #   с инвариантом и формулой minus()
-$ ./funnyc -o . sqrt.txt --run main 10
-main(10) = 3
 $ ./funnyc -o . sqrt.txt --run main 0
 main(0) = 0
 ```
